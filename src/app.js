@@ -3,14 +3,12 @@ const helmet = require('helmet');
 const cors = require('cors');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
+const { createCorsOptions } = require('../config/cors');
 
 const app = express();
 
 app.use(helmet());
-app.use(cors({
-  origin: process.env.CLIENT_URL || 'http://localhost:5173',
-  credentials: true,
-}));
+app.use(cors(createCorsOptions()));
 app.use(morgan('dev'));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -42,8 +40,16 @@ app.use('/api/notifications', require('../routes/notifications'));
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
 
 app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ message: 'Internal server error' });
+  if (err.code === 'CORS_ORIGIN_BLOCKED') {
+    console.warn(err.message);
+    return res.status(403).json({ success: false, message: 'Origin not allowed by CORS policy' });
+  }
+
+  const diagnostic = process.env.NODE_ENV === 'production'
+    ? { name: err.name, code: err.code, method: req.method, path: req.path }
+    : err.stack || err;
+  console.error('Unhandled request error', diagnostic);
+  return res.status(500).json({ success: false, message: 'Internal server error' });
 });
 
 module.exports = app;

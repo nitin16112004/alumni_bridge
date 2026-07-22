@@ -4,15 +4,16 @@ const { Server } = require('socket.io');
 const app = require('./src/app');
 const connectDB = require('./config/db');
 const initSocket = require('./socket/index');
+const { createCorsOptions } = require('./config/cors');
 
 const PORT = process.env.PORT || 5000;
 
 const server = http.createServer(app);
+const socketCorsOptions = createCorsOptions();
 const io = new Server(server, {
   cors: {
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    ...socketCorsOptions,
     methods: ['GET', 'POST'],
-    credentials: true,
   },
 });
 

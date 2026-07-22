@@ -125,16 +125,25 @@ Create a `.env` file in the root directory.
 
 ```env
 PORT=5000
-
 MONGO_URI=your_mongodb_connection_string
-
 JWT_SECRET=your_jwt_secret
+JWT_SECRET=replace_with_a_long_random_secret
+JWT_EXPIRES_IN=7d
+JWT_COOKIE_EXPIRE=7
+BCRYPT_SALT_ROUNDS=12
+NODE_ENV=production
 
 EMAIL_USER=your_email@gmail.com
 EMAIL_PASS=your_email_password
 
-CLIENT_URL=http://localhost:5173
+CLIENT_URL=https://alumni-bridge-frontend.vercel.app
+CLIENT_URLS=https://alumni-bridge-frontend.vercel.app,http://localhost:5173
 ```
+
+`CLIENT_URL` is the canonical Vercel production origin. `CLIENT_URLS` is a
+comma-separated allowlist for additional trusted origins. Origins are normalized,
+so a trailing slash does not create a mismatch. Never use `*` while credentials
+are enabled. Changing these values on Render requires a service redeploy or restart.
 
 ---
 
@@ -282,18 +291,13 @@ src/utils/email.js
 
 # CORS Configuration
 
-Example:
+The API and Socket.IO server share the same controlled origin allowlist from
+`config/cors.js`. Requests without an `Origin` header (for example curl and
+server-to-server health checks) are allowed. Unknown browser origins are rejected.
 
-```javascript
-app.use(
-  cors({
-    origin: [
-      "http://localhost:5173",
-      "https://alumni-bridge-frontend.vercel.app/"
-    ],
-    credentials: true,
-  })
-);
+```env
+CLIENT_URL=https://alumni-bridge-frontend.vercel.app
+CLIENT_URLS=https://alumni-bridge-frontend.vercel.app,http://localhost:5173
 ```
 
 ---

@@ -4,9 +4,10 @@ const bcrypt = require('bcryptjs');
 const collegeSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
-    email: { type: String, required: true, unique: true, lowercase: true },
-    password: { type: String, required: true, select: false },
-    domain: { type: String },
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    password: { type: String, required: true, minlength: 6, select: false },
+    domain: { type: String, lowercase: true, trim: true },
+    slug: { type: String, required: true, unique: true, lowercase: true, trim: true },
     logo: { type: String },
     pendingUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     approvedAlumni: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
