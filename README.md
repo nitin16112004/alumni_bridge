@@ -2,6 +2,11 @@
 
 A scalable Node.js + Express backend for the Alumni Bridge platform that enables mentorship, real-time communication, discussions, jobs, events, notifications, and role-based access for students, alumni, and colleges.
 
+Production configuration, rollout order, and schema/index migration steps are
+documented in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) and
+[`docs/SCHEMA_MIGRATION.md`](docs/SCHEMA_MIGRATION.md). Copy `.env.example` for
+local development; never commit `.env`.
+
 ---
 
 # Features
