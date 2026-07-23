@@ -8,8 +8,8 @@ const notificationSchema = new mongoose.Schema(
       enum: ['approval', 'mentorship', 'message', 'job', 'event'],
       required: true,
     },
-    message: { type: String, required: true },
-    link: { type: String },
+    message: { type: String, required: true, trim: true, maxlength: 500 },
+    link: { type: String, trim: true, maxlength: 500 },
     isRead: { type: Boolean, default: false },
   },
   { timestamps: true }
