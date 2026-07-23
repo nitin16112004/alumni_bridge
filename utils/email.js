@@ -2,57 +2,48 @@ const nodemailer = require('nodemailer');
 
 let transporter = null;
 
-const getTransporter = () => {
-  if (!transporter) {
-    const isGmail = (process.env.SMTP_HOST || '').includes('gmail') ||
-                    (process.env.SMTP_USER || '').endsWith('@gmail.com');
-    transporter = nodemailer.createTransport(
-      isGmail
-        ? {
-            service: 'gmail',
-            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-          }
-        : {
-            host: process.env.SMTP_HOST,
-            port: parseInt(process.env.SMTP_PORT) || 587,
-            secure: parseInt(process.env.SMTP_PORT) === 465,
-            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-          }
-    );
+const getEmailConfig = () => {
+  const user = process.env.EMAIL_USER || process.env.SMTP_USER;
+  const pass = process.env.EMAIL_PASS || process.env.SMTP_PASS;
+  if (!user || !pass) {
+    const error = new Error('Email service is not configured');
+    error.code = 'EMAIL_NOT_CONFIGURED';
+    throw error;
   }
+
+  const host = process.env.SMTP_HOST;
+  if (!host && user.endsWith('@gmail.com')) {
+    return { service: 'gmail', auth: { user, pass } };
+  }
+  if (!host) {
+    const error = new Error('SMTP_HOST is required for non-Gmail email accounts');
+    error.code = 'EMAIL_NOT_CONFIGURED';
+    throw error;
+  }
+
+  const port = Number(process.env.SMTP_PORT) || 587;
+  return { host, port, secure: port === 465, auth: { user, pass } };
+};
+
+const getTransporter = () => {
+  if (!transporter) transporter = nodemailer.createTransport(getEmailConfig());
   return transporter;
 };
 
 const sendEmail = async ({ to, subject, html }) => {
-  const isDev = process.env.NODE_ENV !== 'production';
-
-  // Extract OTP from html for console fallback (matches 6 consecutive digits)
-  const otpMatch = html.match(/\b(\d{6})\b/);
-  const otp = otpMatch ? otpMatch[1] : null;
-
   try {
     await getTransporter().sendMail({
-      from: process.env.FROM_EMAIL || process.env.SMTP_USER,
+      from: process.env.FROM_EMAIL || process.env.EMAIL_USER || process.env.SMTP_USER,
       to,
       subject,
       html,
     });
-    if (isDev) console.log(`[Email] Sent "${subject}" to ${to}`);
-  } catch (err) {
-    transporter = null; // reset so next attempt uses fresh credentials
-    if (isDev) {
-      console.warn(`[Email] SMTP failed: ${err.message}`);
-      if (otp) {
-        console.log('─────────────────────────────────────');
-        console.log('[OTP DEV FALLBACK]');
-        console.log(`  To      : ${to}`);
-        console.log(`  Subject : ${subject}`);
-        console.log(`  OTP     : ${otp}`);
-        console.log('─────────────────────────────────────');
-      }
-      return;
-    }
-    throw err;
+    if (process.env.NODE_ENV !== 'production') console.log('[Email] Message accepted by provider');
+  } catch (error) {
+    transporter = null;
+    const safeError = new Error('Email delivery failed');
+    safeError.code = error.code === 'EMAIL_NOT_CONFIGURED' ? error.code : 'EMAIL_DELIVERY_FAILED';
+    throw safeError;
   }
 };
 

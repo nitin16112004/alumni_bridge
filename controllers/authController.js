@@ -1,117 +1,182 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
 const College = require('../models/College');
+const User = require('../models/User');
+const ApiError = require('../utils/ApiError');
+const asyncHandler = require('../utils/asyncHandler');
+const {
+  assertObjectId,
+  optionalString,
+  requireEmail,
+  requireString,
+} = require('../utils/validation');
 
-const signToken = (id, entityType = 'user') =>
-  jwt.sign({ id, entityType }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
-  });
+const signToken = (id, entityType = 'user') => jwt.sign(
+  { id: String(id), entityType },
+  process.env.JWT_SECRET,
+  { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+);
 
-const cookieOptions = () => ({
-  expires: new Date(Date.now() + (parseInt(process.env.JWT_COOKIE_EXPIRE) || 7) * 24 * 60 * 60 * 1000),
-  httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
-  sameSite: 'lax',
+const userPayload = (user) => ({
+  _id: user._id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  isApproved: user.isApproved,
+  approvalStatus: user.approvalStatus,
+  collegeId: user.collegeId,
 });
 
-exports.registerUser = async (req, res) => {
-  try {
-    const { name, email, password, role, collegeId, graduationYear } = req.body;
-    if (!['student', 'alumni'].includes(role)) {
-      return res.status(400).json({ message: 'Role must be student or alumni' });
+const collegePayload = (college) => ({
+  _id: college._id,
+  name: college.name,
+  email: college.email,
+  domain: college.domain,
+  entityType: 'college',
+  isApproved: true,
+});
+
+const assertPassword = (value, field = 'Password') => {
+  if (typeof value !== 'string' || value.length < 8 || value.length > 72) {
+    throw new ApiError(400, `${field} must be between 8 and 72 characters`);
+  }
+  return value;
+};
+
+const assertEmailAvailable = async (email) => {
+  const [user, college] = await Promise.all([
+    User.exists({ email }),
+    College.exists({ email }),
+  ]);
+  if (user || college) throw new ApiError(409, 'Email already registered');
+};
+
+exports.registerUser = asyncHandler(async (req, res) => {
+  const name = requireString(req.body.name, 'Name', { min: 2, max: 100 });
+  const email = requireEmail(req.body.email);
+  const password = assertPassword(req.body.password);
+  const { role } = req.body;
+  if (!['student', 'alumni'].includes(role)) {
+    throw new ApiError(400, 'Role must be student or alumni');
+  }
+
+  let collegeId = null;
+  if (req.body.collegeId) {
+    assertObjectId(req.body.collegeId, 'collegeId');
+    const collegeExists = await College.exists({ _id: req.body.collegeId });
+    if (!collegeExists) throw new ApiError(400, 'Invalid collegeId');
+    collegeId = req.body.collegeId;
+  }
+
+  let graduationYear;
+  if (role === 'alumni' && req.body.graduationYear !== undefined) {
+    graduationYear = Number(req.body.graduationYear);
+    if (!Number.isInteger(graduationYear) || graduationYear < 1950 || graduationYear > 2100) {
+      throw new ApiError(400, 'Graduation year must be between 1950 and 2100');
     }
+  }
 
-    const existing = await User.findOne({ email });
-    if (existing) return res.status(400).json({ message: 'Email already registered' });
+  await assertEmailAvailable(email);
 
-    const user = await User.create({
+  let user;
+  try {
+    user = await User.create({
       name,
       email,
       password,
       role,
-      collegeId: collegeId || null,
-      graduationYear: role === 'alumni' ? graduationYear : undefined,
+      collegeId,
+      graduationYear,
       isApproved: false,
+      approvalStatus: 'pending',
     });
-
-    if (collegeId) {
-      const College = require('../models/College');
-      await College.findByIdAndUpdate(collegeId, {
-        $addToSet: { pendingUsers: user._id },
-      });
-    }
-
-    const token = signToken(user._id);
-    res.status(201).json({
-      token,
-      user: { _id: user._id, name: user.name, email: user.email, role: user.role, isApproved: user.isApproved, collegeId: user.collegeId },
-    });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  } catch (error) {
+    if (error.code === 11000) throw new ApiError(409, 'Email already registered');
+    throw error;
   }
-};
 
-exports.registerCollege = async (req, res) => {
+  if (collegeId) {
+    await College.findByIdAndUpdate(collegeId, { $addToSet: { pendingUsers: user._id } });
+  }
+
+  const token = signToken(user._id, 'user');
+  res.status(201).json({
+    success: true,
+    token,
+    user: userPayload(user),
+    entityType: 'user',
+  });
+});
+
+exports.registerCollege = asyncHandler(async (req, res) => {
+  const name = requireString(req.body.name, 'Name', { min: 2, max: 150 });
+  const email = requireEmail(req.body.email);
+  const password = assertPassword(req.body.password);
+  const domain = optionalString(req.body.domain, 'Domain', { max: 255 });
+
+  await assertEmailAvailable(email);
+
+  let college;
   try {
-    const { name, email, password, domain } = req.body;
-    const existing = await College.findOne({ email });
-    if (existing) return res.status(400).json({ message: 'Email already registered' });
+    college = await College.create({ name, email, password, domain: domain?.toLowerCase() });
+  } catch (error) {
+    if (error.code === 11000) throw new ApiError(409, 'Email already registered');
+    throw error;
+  }
 
-    const college = await College.create({ name, email, password, domain });
-    const token = signToken(college._id, 'college');
+  const token = signToken(college._id, 'college');
+  res.status(201).json({
+    success: true,
+    token,
+    college: collegePayload(college),
+    entityType: 'college',
+  });
+});
 
-    res.status(201).json({
-      token,
-      college: { _id: college._id, name: college.name, email: college.email },
+exports.login = asyncHandler(async (req, res) => {
+  const email = requireEmail(req.body.email);
+  if (typeof req.body.password !== 'string' || !req.body.password) {
+    throw new ApiError(400, 'Password is required');
+  }
+
+  const user = await User.findOne({ email }).select('+password');
+  if (user) {
+    if (!(await user.comparePassword(req.body.password))) {
+      throw new ApiError(401, 'Invalid credentials');
+    }
+    return res.json({
+      success: true,
+      token: signToken(user._id, 'user'),
+      user: userPayload(user),
+      entityType: 'user',
     });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
   }
-};
 
-exports.login = async (req, res) => {
-  try {
-    const { email, password } = req.body;
-
-    // Try user first
-    const user = await User.findOne({ email }).select('+password');
-    if (user) {
-      if (!(await user.comparePassword(password))) {
-        return res.status(401).json({ message: 'Invalid credentials' });
-      }
-      const token = signToken(user._id);
-      res.cookie('token', token, cookieOptions());
-      return res.json({
-        token,
-        user: { _id: user._id, name: user.name, email: user.email, role: user.role, isApproved: user.isApproved, collegeId: user.collegeId },
-        entityType: 'user',
-      });
-    }
-
-    // Fall back to college
-    const college = await College.findOne({ email }).select('+password');
-    if (college) {
-      if (!(await college.comparePassword(password))) {
-        return res.status(401).json({ message: 'Invalid credentials' });
-      }
-      const token = signToken(college._id, 'college');
-      res.cookie('token', token, cookieOptions());
-      return res.json({
-        token,
-        college: { _id: college._id, name: college.name, email: college.email },
-        entityType: 'college',
-      });
-    }
-
-    return res.status(401).json({ message: 'Invalid credentials' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  const college = await College.findOne({ email }).select('+password');
+  if (!college || !(await college.comparePassword(req.body.password))) {
+    throw new ApiError(401, 'Invalid credentials');
   }
-};
 
-exports.getMe = async (req, res) => {
+  return res.json({
+    success: true,
+    token: signToken(college._id, 'college'),
+    college: collegePayload(college),
+    entityType: 'college',
+  });
+});
+
+exports.getMe = asyncHandler(async (req, res) => {
   if (req.entityType === 'college') {
-    return res.json({ college: req.college, entityType: 'college' });
+    return res.json({
+      success: true,
+      college: collegePayload(req.college),
+      entityType: 'college',
+    });
   }
-  res.json({ user: req.user, entityType: 'user' });
-};
+  return res.json({
+    success: true,
+    user: userPayload(req.user),
+    entityType: 'user',
+  });
+});
+
+exports.signToken = signToken;
