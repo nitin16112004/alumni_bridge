@@ -1,93 +1,138 @@
 const College = require('../models/College');
 const User = require('../models/User');
-const Notification = require('../models/Notification');
+const ApiError = require('../utils/ApiError');
+const asyncHandler = require('../utils/asyncHandler');
+const { createNotificationSafely } = require('../services/notificationService');
+const { assertObjectId } = require('../utils/validation');
 
-exports.getCollegeInfo = async (req, res) => {
-  try {
-    const college = await College.findById(req.college._id).select('-password');
-    res.json(college);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+exports.getCollegeInfo = asyncHandler(async (req, res) => {
+  const college = await College.findById(req.college._id).select('-password');
+  if (!college) throw new ApiError(404, 'College not found');
+  res.json(college);
+});
+
+exports.listColleges = asyncHandler(async (req, res) => {
+  const colleges = await College.find({}).select('name domain logo').sort({ name: 1 }).limit(500);
+  res.json(colleges);
+});
+
+exports.getPendingUsers = asyncHandler(async (req, res) => {
+  const users = await User.find({
+    collegeId: req.college._id,
+    isApproved: false,
+    $or: [
+      { approvalStatus: 'pending' },
+      { approvalStatus: { $exists: false } },
+    ],
+  })
+    .select('name email role graduationYear createdAt approvalStatus isApproved')
+    .sort({ createdAt: 1 })
+    .limit(500);
+  res.json(users);
+});
+
+const getScopedUser = async (college, userId) => {
+  assertObjectId(userId, 'userId');
+  const user = await User.findById(userId);
+  if (!user) throw new ApiError(404, 'User not found');
+  if (!user.collegeId || String(user.collegeId) !== String(college._id)) {
+    throw new ApiError(403, 'User does not belong to your college');
   }
+  return user;
 };
 
-exports.listColleges = async (req, res) => {
+exports.approveUser = asyncHandler(async (req, res) => {
+  const user = await getScopedUser(req.college, req.params.userId);
+  const isPending = !user.isApproved && (!user.approvalStatus || user.approvalStatus === 'pending');
+  if (!isPending) throw new ApiError(409, `User is already ${user.approvalStatus || 'processed'}`);
+
+  const updatedUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      collegeId: req.college._id,
+      isApproved: false,
+      $or: [
+        { approvalStatus: 'pending' },
+        { approvalStatus: { $exists: false } },
+      ],
+    },
+    { $set: { isApproved: true, approvalStatus: 'approved' } },
+    { new: true, runValidators: true }
+  );
+  if (!updatedUser) throw new ApiError(409, 'User approval status changed; refresh and try again');
+
+  const arrayField = updatedUser.role === 'alumni' ? 'approvedAlumni' : 'approvedStudents';
+  const otherArrayField = updatedUser.role === 'alumni' ? 'approvedStudents' : 'approvedAlumni';
   try {
-    const colleges = await College.find({}).select('name domain logo');
-    res.json(colleges);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+    await College.updateOne(
+      { _id: req.college._id },
+      {
+        $pull: { pendingUsers: updatedUser._id, [otherArrayField]: updatedUser._id },
+        $addToSet: { [arrayField]: updatedUser._id },
+      }
+    );
+  } catch (error) {
+    await User.updateOne(
+      { _id: updatedUser._id, approvalStatus: 'approved' },
+      { $set: { isApproved: false, approvalStatus: 'pending' } }
+    );
+    throw error;
   }
-};
 
-exports.getPendingUsers = async (req, res) => {
+  const link = updatedUser.role === 'alumni' ? '/alumni/dashboard' : '/dashboard';
+  await createNotificationSafely({
+    userId: updatedUser._id,
+    type: 'approval',
+    message: `Your registration has been approved by ${req.college.name}!`,
+    link,
+  }, req.app.get('io'));
+  res.json({ success: true, message: 'User approved', user: updatedUser });
+});
+
+exports.rejectUser = asyncHandler(async (req, res) => {
+  const user = await getScopedUser(req.college, req.params.userId);
+  const isPending = !user.isApproved && (!user.approvalStatus || user.approvalStatus === 'pending');
+  if (!isPending) throw new ApiError(409, `User is already ${user.approvalStatus || 'processed'}`);
+
+  const updatedUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      collegeId: req.college._id,
+      isApproved: false,
+      $or: [
+        { approvalStatus: 'pending' },
+        { approvalStatus: { $exists: false } },
+      ],
+    },
+    { $set: { isApproved: false, approvalStatus: 'rejected' } },
+    { new: true, runValidators: true }
+  );
+  if (!updatedUser) throw new ApiError(409, 'User approval status changed; refresh and try again');
+
   try {
-    const college = await College.findById(req.college._id).populate('pendingUsers', 'name email role graduationYear createdAt');
-    res.json(college.pendingUsers);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+    await College.updateOne(
+      { _id: req.college._id },
+      {
+        $pull: {
+          pendingUsers: updatedUser._id,
+          approvedAlumni: updatedUser._id,
+          approvedStudents: updatedUser._id,
+        },
+      },
+    );
+  } catch (error) {
+    await User.updateOne(
+      { _id: updatedUser._id, approvalStatus: 'rejected' },
+      { $set: { isApproved: false, approvalStatus: 'pending' } }
+    );
+    throw error;
   }
-};
 
-exports.approveUser = async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    if (!user.collegeId || user.collegeId.toString() !== req.college._id.toString()) {
-      return res.status(403).json({ message: 'User does not belong to your college' });
-    }
-
-    user.isApproved = true;
-    await user.save();
-
-    const arrayField = user.role === 'alumni' ? 'approvedAlumni' : 'approvedStudents';
-    await College.findByIdAndUpdate(req.college._id, {
-      $pull: { pendingUsers: userId },
-      $addToSet: { [arrayField]: userId },
-    });
-
-    await Notification.create({
-      userId,
-      type: 'approval',
-      message: `Your registration has been approved by ${req.college.name}!`,
-      link: '/dashboard',
-    });
-
-    const io = req.app.get('io');
-    if (io) io.to(`user_${userId}`).emit('notification', { message: `Approved by ${req.college.name}` });
-
-    res.json({ message: 'User approved', user });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-exports.rejectUser = async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    if (!user.collegeId || user.collegeId.toString() !== req.college._id.toString()) {
-      return res.status(403).json({ message: 'User does not belong to your college' });
-    }
-
-    await College.findByIdAndUpdate(req.college._id, {
-      $pull: { pendingUsers: userId },
-    });
-
-    await Notification.create({
-      userId,
-      type: 'approval',
-      message: `Your registration was not approved by ${req.college.name}.`,
-      link: '/register',
-    });
-
-    const io = req.app.get('io');
-    if (io) io.to(`user_${userId}`).emit('notification', { message: `Not approved by ${req.college.name}` });
-
-    res.json({ message: 'User rejected' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+  await createNotificationSafely({
+    userId: updatedUser._id,
+    type: 'approval',
+    message: `Your registration was not approved by ${req.college.name}.`,
+    link: '/profile',
+  }, req.app.get('io'));
+  res.json({ success: true, message: 'User rejected', user: updatedUser });
+});
