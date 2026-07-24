@@ -1,130 +1,163 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
-const User = require('../models/User');
+const College = require('../models/College');
 const Otp = require('../models/Otp');
+const User = require('../models/User');
+const ApiError = require('../utils/ApiError');
+const asyncHandler = require('../utils/asyncHandler');
 const { sendEmail, otpEmailHtml } = require('../utils/email');
+const { requireEmail } = require('../utils/validation');
 
-const generateOtp = () => crypto.randomInt(100000, 999999).toString();
+const MAX_ATTEMPTS = 5;
+const VALID_PURPOSES = new Set(['verification', 'password-reset']);
+const neutralMessage = 'If an eligible account exists, an OTP will be sent';
 
-const expiresAt = () => {
-  const mins = parseInt(process.env.OTP_EXPIRES_MIN) || 10;
-  return new Date(Date.now() + mins * 60 * 1000);
+const generateOtp = () => crypto.randomInt(100000, 1000000).toString();
+const expirationDate = () => new Date(
+  Date.now() + (Number(process.env.OTP_EXPIRES_MIN) || 10) * 60 * 1000
+);
+
+const findAccount = async (email, includePassword = false) => {
+  const selection = includePassword ? '+password' : undefined;
+  const [user, college] = await Promise.all([
+    selection ? User.findOne({ email }).select(selection) : User.findOne({ email }),
+    selection ? College.findOne({ email }).select(selection) : College.findOne({ email }),
+  ]);
+  return user ? { account: user, entityType: 'user' } : college ? { account: college, entityType: 'college' } : null;
 };
 
-// POST /api/auth/send-otp  { email, purpose: 'verification'|'password-reset' }
-exports.sendOtp = async (req, res) => {
+const issueOtp = async (email, purpose) => {
+  const account = await findAccount(email);
+  if (!account) return false;
+
+  const existing = await Otp.findOne({ email, purpose });
+  const cooldownMs = (Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 60) * 1000;
+  if (
+    existing
+    && !existing.used
+    && existing.expiresAt > new Date()
+    && Date.now() - existing.lastSentAt.getTime() < cooldownMs
+  ) {
+    return true;
+  }
+
+  const otp = generateOtp();
+  const hashedOtp = await bcrypt.hash(otp, Number(process.env.BCRYPT_SALT_ROUNDS) || 12);
+  const now = new Date();
+
+  await Otp.findOneAndUpdate(
+    { email, purpose },
+    {
+      $set: {
+        otp: hashedOtp,
+        expiresAt: expirationDate(),
+        used: false,
+        attempts: 0,
+        lastSentAt: now,
+      },
+      $setOnInsert: { email, purpose },
+    },
+    { upsert: true, runValidators: true, setDefaultsOnInsert: true }
+  );
+
   try {
-    const { email, purpose = 'verification' } = req.body;
-    if (!email) return res.status(400).json({ message: 'Email is required' });
-
-    if (purpose === 'password-reset') {
-      const userExists = await User.findOne({ email });
-      if (!userExists) return res.status(404).json({ message: 'No account found with that email' });
-    }
-
-    // Delete any existing OTPs for this email + purpose
-    await Otp.deleteMany({ email, purpose });
-
-    const otp = generateOtp();
-    const salt = parseInt(process.env.BCRYPT_SALT_ROUNDS) || 12;
-    const hashedOtp = await bcrypt.hash(otp, salt);
-
-    await Otp.create({ email, otp: hashedOtp, purpose, expiresAt: expiresAt() });
-
     await sendEmail({
       to: email,
-      subject: purpose === 'password-reset' ? 'Reset your password — Alumni Bridge' : 'Verify your email — Alumni Bridge',
+      subject: purpose === 'password-reset'
+        ? 'Reset your password — Alumni Bridge'
+        : 'Verify your email — Alumni Bridge',
       html: otpEmailHtml(otp, purpose === 'password-reset' ? 'password reset' : 'email verification'),
     });
-
-    res.json({ message: `OTP sent to ${email}` });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  } catch (error) {
+    await Otp.deleteOne({ email, purpose, otp: hashedOtp });
+    throw new ApiError(503, 'Email service is temporarily unavailable');
   }
+  return true;
 };
 
-// POST /api/auth/verify-otp  { email, otp, purpose }
-exports.verifyOtp = async (req, res) => {
-  try {
-    const { email, otp, purpose = 'verification' } = req.body;
-    if (!email || !otp) return res.status(400).json({ message: 'Email and OTP are required' });
+const getOtpRecord = async (email, purpose) => {
+  const record = await Otp.findOne({ email, purpose, used: false });
+  if (!record) throw new ApiError(400, 'OTP is invalid, expired, or already used');
+  if (record.expiresAt <= new Date()) {
+    await Otp.deleteOne({ _id: record._id });
+    throw new ApiError(400, 'OTP has expired');
+  }
+  if (record.attempts >= MAX_ATTEMPTS) {
+    throw new ApiError(429, 'Maximum OTP verification attempts exceeded');
+  }
+  return record;
+};
 
-    const record = await Otp.findOne({ email, purpose, used: false });
-    if (!record) return res.status(400).json({ message: 'OTP not found or already used' });
-    if (record.expiresAt < new Date()) return res.status(400).json({ message: 'OTP has expired' });
-
-    const valid = await bcrypt.compare(otp, record.otp);
-    if (!valid) return res.status(400).json({ message: 'Invalid OTP' });
-
-    record.used = true;
-    await record.save();
-
-    if (purpose === 'verification') {
-      await User.findOneAndUpdate({ email }, { isEmailVerified: true });
+const verifyAndConsumeOtp = async (email, otp, purpose) => {
+  if (!/^\d{6}$/.test(String(otp || ''))) throw new ApiError(400, 'OTP must be 6 digits');
+  const record = await getOtpRecord(email, purpose);
+  const valid = await bcrypt.compare(String(otp), record.otp);
+  if (!valid) {
+    const updated = await Otp.findOneAndUpdate(
+      { _id: record._id, used: false, attempts: { $lt: MAX_ATTEMPTS } },
+      { $inc: { attempts: 1 } },
+      { new: true }
+    );
+    if (updated?.attempts >= MAX_ATTEMPTS) {
+      throw new ApiError(429, 'Maximum OTP verification attempts exceeded');
     }
-
-    res.json({ message: 'OTP verified successfully', verified: true });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+    throw new ApiError(400, 'Invalid OTP');
   }
+
+  const consumed = await Otp.findOneAndUpdate(
+    { _id: record._id, used: false, attempts: { $lt: MAX_ATTEMPTS }, expiresAt: { $gt: new Date() } },
+    { $set: { used: true } },
+    { new: true }
+  );
+  if (!consumed) throw new ApiError(409, 'OTP has already been used');
 };
 
-// POST /api/auth/forgot-password  { email }
-exports.forgotPassword = async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ message: 'Email is required' });
+exports.sendOtp = asyncHandler(async (req, res) => {
+  const email = requireEmail(req.body.email);
+  const purpose = req.body.purpose || 'verification';
+  if (!VALID_PURPOSES.has(purpose)) throw new ApiError(400, 'Invalid OTP purpose');
+  await issueOtp(email, purpose);
+  res.json({ success: true, message: neutralMessage });
+});
 
-    const user = await User.findOne({ email });
-    if (!user) return res.status(404).json({ message: 'No account found with that email' });
+exports.verifyOtp = asyncHandler(async (req, res) => {
+  const email = requireEmail(req.body.email);
+  const purpose = req.body.purpose || 'verification';
+  if (!VALID_PURPOSES.has(purpose)) throw new ApiError(400, 'Invalid OTP purpose');
 
-    await Otp.deleteMany({ email, purpose: 'password-reset' });
-
-    const otp = generateOtp();
-    const hashedOtp = await bcrypt.hash(otp, parseInt(process.env.BCRYPT_SALT_ROUNDS) || 12);
-    await Otp.create({ email, otp: hashedOtp, purpose: 'password-reset', expiresAt: expiresAt() });
-
-    await sendEmail({
-      to: email,
-      subject: 'Reset your password — Alumni Bridge',
-      html: otpEmailHtml(otp, 'password reset'),
-    });
-
-    res.json({ message: `Password reset OTP sent to ${email}` });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+  await verifyAndConsumeOtp(email, req.body.otp, purpose);
+  if (purpose === 'verification') {
+    await Promise.all([
+      User.updateOne({ email }, { $set: { isEmailVerified: true } }),
+      College.updateOne({ email }, { $set: { isEmailVerified: true } }),
+    ]);
   }
-};
+  res.json({ success: true, message: 'OTP verified successfully', verified: true });
+});
 
-// POST /api/auth/reset-password  { email, otp, newPassword }
-exports.resetPassword = async (req, res) => {
-  try {
-    const { email, otp, newPassword } = req.body;
-    if (!email || !otp || !newPassword) {
-      return res.status(400).json({ message: 'Email, OTP, and new password are required' });
-    }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters' });
-    }
+exports.forgotPassword = asyncHandler(async (req, res) => {
+  const email = requireEmail(req.body.email);
+  await issueOtp(email, 'password-reset');
+  res.json({ success: true, message: neutralMessage });
+});
 
-    const record = await Otp.findOne({ email, purpose: 'password-reset', used: false });
-    if (!record) return res.status(400).json({ message: 'OTP not found or already used' });
-    if (record.expiresAt < new Date()) return res.status(400).json({ message: 'OTP has expired' });
-
-    const valid = await bcrypt.compare(otp, record.otp);
-    if (!valid) return res.status(400).json({ message: 'Invalid OTP' });
-
-    record.used = true;
-    await record.save();
-
-    const user = await User.findOne({ email });
-    if (!user) return res.status(404).json({ message: 'User not found' });
-
-    user.password = newPassword;
-    await user.save();
-
-    res.json({ message: 'Password reset successfully' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+exports.resetPassword = asyncHandler(async (req, res) => {
+  const email = requireEmail(req.body.email);
+  const { newPassword } = req.body;
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 72) {
+    throw new ApiError(400, 'Password must be between 8 and 72 characters');
   }
-};
+
+  const result = await findAccount(email, true);
+  if (!result) throw new ApiError(400, 'OTP is invalid, expired, or already used');
+  if (await result.account.comparePassword(newPassword)) {
+    throw new ApiError(400, 'New password must differ from the current password');
+  }
+
+  await verifyAndConsumeOtp(email, req.body.otp, 'password-reset');
+  result.account.password = newPassword;
+  await result.account.save();
+  res.json({ success: true, message: 'Password reset successfully' });
+});
+
+exports._private = { issueOtp, verifyAndConsumeOtp };

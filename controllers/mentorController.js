@@ -1,90 +1,108 @@
 const Mentor = require('../models/Mentor');
+const ApiError = require('../utils/ApiError');
+const asyncHandler = require('../utils/asyncHandler');
+const {
+  assertObjectId,
+  escapeRegex,
+  optionalString,
+  parsePagination,
+  stringArray,
+} = require('../utils/validation');
 
-exports.listMentors = async (req, res) => {
-  try {
-    const { expertise, company, collegeId } = req.query;
-    const filter = { isActive: true };
-
-    if (collegeId) filter.collegeId = collegeId;
-    if (company) filter.company = new RegExp(company, 'i');
-    if (expertise) filter.expertise = { $in: [new RegExp(expertise, 'i')] };
-
-    const mentors = await Mentor.find(filter)
-      .populate('userId', 'name email profilePhoto bio skills currentRole')
-      .populate('collegeId', 'name');
-
-    res.json(mentors);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+const validateMentorUpdates = (body) => {
+  const updates = {};
+  if (body.expertise !== undefined) {
+    updates.expertise = stringArray(body.expertise, 'Expertise', { maxItems: 20, maxLength: 80 });
   }
-};
-
-exports.getMentor = async (req, res) => {
-  try {
-    const mentor = await Mentor.findById(req.params.id)
-      .populate('userId', 'name email profilePhoto bio skills currentRole graduationYear')
-      .populate('collegeId', 'name domain');
-    if (!mentor) return res.status(404).json({ message: 'Mentor not found' });
-    res.json(mentor);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-exports.createMentor = async (req, res) => {
-  try {
-    if (req.user.role !== 'alumni') {
-      return res.status(403).json({ message: 'Only alumni can create mentor profiles' });
+  if (body.company !== undefined) updates.company = optionalString(body.company, 'Company', { max: 150 });
+  if (body.role !== undefined) updates.role = optionalString(body.role, 'Role', { max: 150 });
+  if (body.bio !== undefined) updates.bio = optionalString(body.bio, 'Bio', { max: 2000 });
+  if (body.yearsOfExperience !== undefined) {
+    const years = Number(body.yearsOfExperience);
+    if (!Number.isFinite(years) || years < 0 || years > 80) {
+      throw new ApiError(400, 'Years of experience must be between 0 and 80');
     }
-
-    const { expertise, company, role, yearsOfExperience, bio, availability } = req.body;
-
-    // findOneAndUpdate with upsert avoids race-condition duplicate-key 500s
-    const mentor = await Mentor.findOneAndUpdate(
-      { userId: req.user._id },
-      { userId: req.user._id, collegeId: req.user.collegeId, expertise, company, role, yearsOfExperience, bio, availability },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-
-    res.status(201).json(mentor);
-  } catch (err) {
-    if (err.code === 11000) {
-      return res.status(400).json({ message: 'Mentor profile already exists' });
+    updates.yearsOfExperience = years;
+  }
+  for (const booleanField of ['availability', 'isActive']) {
+    if (body[booleanField] !== undefined) {
+      if (typeof body[booleanField] !== 'boolean') {
+        throw new ApiError(400, `${booleanField} must be a boolean`);
+      }
+      updates[booleanField] = body[booleanField];
     }
-    res.status(500).json({ message: err.message });
   }
+  return updates;
 };
 
-exports.updateMentor = async (req, res) => {
-  try {
-    const mentor = await Mentor.findOne({ _id: req.params.id, userId: req.user._id });
-    if (!mentor) return res.status(404).json({ message: 'Mentor not found or unauthorized' });
+const populateMentor = (query, requireApproved = true) => query
+  .populate({
+    path: 'userId',
+    select: 'name profilePhoto bio skills currentRole graduationYear role isApproved',
+    ...(requireApproved ? { match: { isApproved: true, approvalStatus: { $ne: 'rejected' } } } : {}),
+  })
+  .populate('collegeId', 'name domain');
 
-    const { expertise, company, role, yearsOfExperience, bio, availability, isActive } = req.body;
-    Object.assign(mentor, { expertise, company, role, yearsOfExperience, bio, availability, isActive });
-    await mentor.save();
-    res.json(mentor);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
+exports.listMentors = asyncHandler(async (req, res) => {
+  const { expertise, company, collegeId } = req.query;
+  const { limit, skip } = parsePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
+  const filter = { isActive: true };
+  if (collegeId) {
+    assertObjectId(collegeId, 'collegeId');
+    filter.collegeId = collegeId;
   }
-};
+  if (company) filter.company = new RegExp(escapeRegex(String(company).slice(0, 100)), 'i');
+  if (expertise) {
+    filter.expertise = { $in: [new RegExp(escapeRegex(String(expertise).slice(0, 100)), 'i')] };
+  }
 
-exports.deleteMentor = async (req, res) => {
-  try {
-    const mentor = await Mentor.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
-    if (!mentor) return res.status(404).json({ message: 'Mentor not found or unauthorized' });
-    res.json({ message: 'Mentor profile deleted' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+  const mentors = await populateMentor(
+    Mentor.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit)
+  );
+  res.json(mentors.filter((mentor) => mentor.userId));
+});
 
-exports.getMyMentorProfile = async (req, res) => {
-  try {
-    const mentor = await Mentor.findOne({ userId: req.user._id });
-    if (!mentor) return res.status(404).json({ message: 'No mentor profile found' });
-    res.json(mentor);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
+exports.getMentor = asyncHandler(async (req, res) => {
+  assertObjectId(req.params.id, 'mentor id');
+  const mentor = await populateMentor(Mentor.findOne({ _id: req.params.id, isActive: true }));
+  if (!mentor?.userId) throw new ApiError(404, 'Mentor not found');
+  res.json(mentor);
+});
+
+exports.createMentor = asyncHandler(async (req, res) => {
+  const updates = validateMentorUpdates(req.body);
+  const mentor = await Mentor.findOneAndUpdate(
+    { userId: req.user._id },
+    {
+      $set: { ...updates, collegeId: req.user.collegeId || null },
+      $setOnInsert: { userId: req.user._id },
+    },
+    { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+  );
+  res.status(201).json(mentor);
+});
+
+exports.updateMentor = asyncHandler(async (req, res) => {
+  assertObjectId(req.params.id, 'mentor id');
+  const updates = validateMentorUpdates(req.body);
+  const mentor = await Mentor.findOneAndUpdate(
+    { _id: req.params.id, userId: req.user._id },
+    { $set: updates },
+    { new: true, runValidators: true }
+  );
+  if (!mentor) throw new ApiError(404, 'Mentor not found');
+  res.json(mentor);
+});
+
+exports.deleteMentor = asyncHandler(async (req, res) => {
+  assertObjectId(req.params.id, 'mentor id');
+  const mentor = await Mentor.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
+  if (!mentor) throw new ApiError(404, 'Mentor not found');
+  res.json({ success: true, message: 'Mentor profile deleted' });
+});
+
+exports.getMyMentorProfile = asyncHandler(async (req, res) => {
+  const mentor = await Mentor.findOne({ userId: req.user._id });
+  if (!mentor) throw new ApiError(404, 'No mentor profile found');
+  res.json(mentor);
+});

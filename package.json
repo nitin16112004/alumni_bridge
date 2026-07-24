@@ -5,7 +5,11 @@
   "main": "server.js",
   "scripts": {
     "dev": "nodemon server.js",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "jest --runInBand",
+    "test:watch": "jest --watch",
+    "check": "node scripts/check.js",
+    "migrate:hardening": "node scripts/migrate-hardening.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -18,10 +22,19 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.4.3",
     "morgan": "^1.10.0",
-    "nodemailer": "^8.0.7",
+    "nodemailer": "^9.0.3",
     "socket.io": "^4.7.5"
   },
   "devDependencies": {
-    "nodemon": "^3.1.4"
+    "jest": "^30.0.5",
+    "mongodb-memory-server": "^10.1.4",
+    "nodemon": "^3.1.4",
+    "socket.io-client": "^4.8.1",
+    "supertest": "^7.1.1"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "restoreMocks": true,
+    "testTimeout": 120000
   }
 }
